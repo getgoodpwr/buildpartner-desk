@@ -178,6 +178,8 @@ async function bpView(){
 }
 
 function renderBP(){
+  const msaOnly = ONLY === 'msa' && BP.items.some(i => i.key === 'msa');
+  if (msaOnly) return renderBPmsa();
   const total = BP.items.length;
   const done = BP.items.filter(i => i.status==='Submitted' || i.status==='Approved').length;
   const pct = total ? Math.round(done/total*100) : 0;
@@ -193,6 +195,28 @@ function renderBP(){
     ${allIn && !BP.closed ? `<div class="done">✓ All set! We've received everything. Thank you so much — our team will review and reach out only if something needs a quick update.</div>` : ''}
     ${BP.items.map(itemCard).join('')}
     <p class="muted" style="text-align:center;margin-top:20px">Files go straight to GoodPWR Solar's secure compliance folder. Max ${BP.maxMb} MB per file.<br>Questions? Email <a href="mailto:${esc(BP.compliance)}">${esc(BP.compliance)}</a></p>
+  </div>`;
+  app.querySelectorAll('.drop input').forEach(inp => inp.addEventListener('change', () => uploadFiles(inp.dataset.key, inp.files)));
+  app.querySelectorAll('.drop').forEach(d => {
+    d.addEventListener('dragover', e => { e.preventDefault(); d.classList.add('drag'); });
+    d.addEventListener('dragleave', () => d.classList.remove('drag'));
+    d.addEventListener('drop', e => { e.preventDefault(); d.classList.remove('drag'); uploadFiles(d.querySelector('input').dataset.key, e.dataTransfer.files); });
+  });
+}
+
+function renderBPmsa(){
+  const it = BP.items.find(i => i.key === 'msa');
+  const others = BP.items.filter(i => i.key !== 'msa' && (i.status === 'Missing' || i.status === 'Needs Redo')).length;
+  const allUrl = location.pathname + '?t=' + encodeURIComponent(TOKEN);
+  app.innerHTML = `<div class="narrow">
+    <div class="hello">
+      <h1>Hi ${esc(BP.contact)}! 👋</h1>
+      <p>Here is the GoodPWR Solar <b style="color:#fff">Build Partner Agreement</b> for <b style="color:#fff">${esc(BP.bpName)}</b>. Your pricing is already filled in. Just add your business details and sign online. It only takes a few minutes.</p>
+    </div>
+    ${BP.closed ? `<div class="card"><b>This request has been closed.</b> If you still need to send something, please email <a href="mailto:${esc(BP.compliance)}">${esc(BP.compliance)}</a>.</div>` : ''}
+    ${itemCard(it)}
+    ${others ? `<div class="card" style="font-size:14px">📂 ${others} other document${others > 1 ? 's are' : ' is'} still needed for your file. <a href="${esc(allUrl)}">See all documents</a></div>` : ''}
+    <p class="muted" style="text-align:center;margin-top:20px">Files go straight to GoodPWR Solar's secure compliance folder.<br>Questions? Email <a href="mailto:${esc(BP.compliance)}">${esc(BP.compliance)}</a></p>
   </div>`;
   app.querySelectorAll('.drop input').forEach(inp => inp.addEventListener('change', () => uploadFiles(inp.dataset.key, inp.files)));
   app.querySelectorAll('.drop').forEach(d => {
@@ -741,7 +765,8 @@ function listPane(){
   const p = $('#pane'); if (!p) return;
   const keepQ = $('#q') ? $('#q').value : '', keepF = $('#fs') ? $('#fs').value : '';
   p.innerHTML = `<div class="filters"><input type="search" id="q" placeholder="Search BP, contact or email">
-    <select id="fs"><option value="">All statuses</option><option value="open">Open (needs docs)</option><option>Complete</option><option>Approved</option><option>Closed</option></select></div>
+    <select id="fs"><option value="">All statuses</option><option value="open">Open (needs docs)</option><option>Complete</option><option>Approved</option><option>Closed</option></select>
+    <button class="btn ghost" id="msaRepBtn" style="white-space:nowrap">📋 MSA report</button></div>
     <div id="rl"></div>`;
   $('#q').value = keepQ; $('#fs').value = keepF;
   const draw = () => {
@@ -759,6 +784,49 @@ function listPane(){
     $('#rl').querySelectorAll('.req').forEach(c => c.onclick = () => openReq(c.dataset.id));
   };
   $('#q').oninput = draw; $('#fs').onchange = draw; draw();
+  $('#msaRepBtn').onclick = openMsaReport;
+}
+
+/* ----- BP Agreement (MSA) report ----- */
+const daysAgo = iso => iso ? Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 864e5)) : null;
+const ago = iso => { const d = daysAgo(iso); return d === null ? '' : d === 0 ? 'today' : d === 1 ? '1 day ago' : d + ' days ago'; };
+function msaReportText(r){
+  const L = [], d = fmtDate(r.generated), recent = r.done.filter(x => daysAgo(x.at) !== null && daysAgo(x.at) <= 30);
+  const sec = (title, list, line) => { L.push('', title + ' (' + list.length + ')'); if (!list.length) L.push('  • None'); list.forEach(x => L.push('  • ' + line(x))); };
+  L.push('BP Agreement (MSA) status: ' + d);
+  L.push('Waiting for BP to sign: ' + r.toSign.length + ' · Waiting for review: ' + r.toReview.length + ' · Waiting for countersign: ' + r.toCountersign.length + ' · Fully signed (last 30 days): ' + recent.length);
+  sec('WAITING FOR BP TO SIGN', r.toSign, x => x.bp + ' — sent ' + fmtDate(x.sent) + (x.lastEmailed ? ', last emailed ' + fmtDate(x.lastEmailed) : '') + (x.msaFollowUps ? ', ' + x.msaFollowUps + ' agreement reminder' + (x.msaFollowUps > 1 ? 's' : '') : '') + (x.redo ? ' — sent back for correction' + (x.note ? ': ' + x.note : '') : ''));
+  sec('SIGNED BY BP, WAITING FOR COMPLIANCE REVIEW', r.toReview, x => x.bp + ' — ' + (x.online ? 'signed online' : 'uploaded a copy') + ' ' + fmtDate(x.signedAt) + ' (' + ago(x.signedAt) + ')');
+  sec('WAITING FOR GOODPWR COUNTERSIGN' + (r.signers && r.signers.length ? ' (' + r.signers.join(', ') + ')' : ''), r.toCountersign, x => x.bp + ' — BP signed ' + fmtDate(x.signedAt) + ', approved ' + fmtDate(x.approvedAt) + ' (' + ago(x.approvedAt) + ')');
+  sec('FULLY SIGNED IN THE LAST 30 DAYS', recent, x => x.bp + ' — ' + (x.uploaded ? 'approved (uploaded copy) ' : 'countersigned ') + fmtDate(x.at) + (x.by ? ' by ' + x.by : ''));
+  return L.join('\n');
+}
+async function openMsaReport(){
+  openDrawer('BP Agreement report', 'Loading…', '<div class="center" style="padding-top:60px"><span class="spin"></span></div>');
+  let r; try { r = await sapi('msaReport'); } catch(e){ return openDrawer('BP Agreement report', '', `<p>${esc(e.message)}</p>`); }
+  const recent = r.done.filter(x => daysAgo(x.at) !== null && daysAgo(x.at) <= 30);
+  const row = (x, extra, btn) => `<div class="di"><div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start"><a href="#" data-open="${esc(x.id)}"><b>${esc(x.bp)}</b></a>${btn || ''}</div><div class="kv">${extra}</div></div>`;
+  const box = (title, n, body, tone) => `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b>${title}</b><span style="font-weight:700;font-size:18px;color:${tone}">${n}</span></div>${body || '<p class="muted" style="margin:0">None</p>'}</div>`;
+  const body = `
+    <div class="footer-acts" style="margin-bottom:12px"><button class="btn sm" id="repCopy">📋 Copy report</button><button class="btn sm ghost" id="repRefresh">↻ Refresh</button></div>
+    ${box('⏳ Waiting for BP to sign', r.toSign.length, r.toSign.map(x => row(x,
+      `Sent ${fmtDate(x.sent)}${x.lastEmailed ? ` · last emailed ${fmtDate(x.lastEmailed)}` : ''}${x.msaFollowUps ? ` · ${x.msaFollowUps} agreement reminder${x.msaFollowUps > 1 ? 's' : ''}` : ''}${x.redo ? `<br><span style="color:var(--bad,#b42318)">Sent back for correction${x.note ? ': ' + esc(x.note) : ''}</span>` : ''}`,
+      `<button class="btn sm ghost" data-remind="${esc(x.id)}" data-email="${esc(x.email)}" data-bp="${esc(x.bp)}">✉️ Send MSA reminder</button>`)).join(''), '#b54708')}
+    ${box('🔎 Signed by BP, waiting for review', r.toReview.length, r.toReview.map(x => row(x, `${x.online ? 'Signed online' : 'Uploaded a copy'} ${fmtDate(x.signedAt)} (${ago(x.signedAt)}) · open it to approve`)).join(''), '#175cd3')}
+    ${box('✍️ Waiting for countersign', r.toCountersign.length, r.toCountersign.map(x => row(x, `BP signed ${fmtDate(x.signedAt)} · approved ${fmtDate(x.approvedAt)} (${ago(x.approvedAt)})`)).join('') + (r.toCountersign.length && r.signers && r.signers.length ? `<p class="muted" style="margin:8px 0 0">Countersigned by ${esc(r.signers.join(', '))}</p>` : ''), '#6941c6')}
+    ${box('✅ Fully signed (last 30 days)', recent.length, recent.map(x => row(x, `${x.uploaded ? 'Approved (uploaded copy)' : 'Countersigned'} ${fmtDate(x.at)}${x.by ? ' by ' + esc(x.by) : ''}`)).join(''), 'var(--ok)')}
+    <p class="muted">Closed requests are not counted as pending. Click a BP name to open their request.</p>`;
+  openDrawer('BP Agreement report', 'As of ' + new Date().toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }), body);
+  const text = msaReportText(r);
+  $('#repCopy').onclick = () => navigator.clipboard.writeText(text).then(() => toast('Report copied. Paste it into an email or chat.'), () => prompt('Copy the report:', text));
+  $('#repRefresh').onclick = openMsaReport;
+  drawer.querySelectorAll('[data-open]').forEach(a => a.onclick = e => { e.preventDefault(); openReq(a.dataset.open); });
+  drawer.querySelectorAll('[data-remind]').forEach(b => b.onclick = async () => {
+    if (!confirm(`Email ${b.dataset.email} a reminder to sign the Build Partner Agreement for ${b.dataset.bp}? Their link opens to just the agreement.`)) return;
+    b.disabled = true;
+    try { await sapi('msaFollowUp', { id: b.dataset.remind }); toast('Agreement reminder sent 📨'); b.textContent = '✓ Sent'; loadReqs().catch(()=>{}); }
+    catch(e){ toast(e.message, true); b.disabled = false; }
+  });
 }
 
 /* ----- New request ----- */
@@ -1410,6 +1478,7 @@ function msaRow(d){
     : m.status === 'Signed by BP' ? (d.items.find(i => i.key === 'msa').status === 'Approved' ? '✍️ Signed by BP · ready for GoodPWR to countersign' : '✍️ Signed by BP online · approve it, then countersign') : 'Not signed online yet';
   return `<div class="kv" style="margin-top:6px;font-size:13px">💲 Option A <b>${esc(Agr.money(m.optionA))}</b> · Option B <b>${esc(Agr.money(m.optionB))}</b>${m.canEditTerms ? ` · <a href="#" id="msaEdit">Edit pricing</a>` : ''}</div>
     <div class="kv" style="font-size:13px">${st}</div>
+    ${m.followUps ? `<div class="kv" style="font-size:13px">✉️ ${m.followUps} agreement-only reminder${m.followUps > 1 ? 's' : ''} · last ${fmtDate(m.lastEmailed)}</div>` : ''}
     ${m.canCountersign ? `<div style="margin-top:8px"><button class="btn sm" id="msaSign">✍️ Countersign for GoodPWR</button></div>`
       : m.status === 'Signed by BP' && d.items.find(i => i.key === 'msa').status === 'Approved' ? `<div class="muted" style="font-size:12px;margin-top:4px">Countersigned by ${esc((m.signers || []).join(', '))}.</div>` : ''}
     <div id="msaBox"></div>`;
@@ -1418,6 +1487,8 @@ function msaRow(d){
 function drawReq(d){
   const outstanding = d.items.filter(i => i.status==='Missing' || i.status==='Needs Redo').length;
   const closed = d.status === 'Closed';
+  const msaIt = d.items.find(i => i.key === 'msa');
+  const msaOpen = !!(msaIt && (msaIt.status === 'Missing' || msaIt.status === 'Needs Redo'));
   drawer.innerHTML = `<header><div><h2>${esc(d.bpName)}</h2><div style="font-size:13px;color:#ccc;margin-top:3px">${esc(d.id)}</div></div><button class="x" aria-label="Close">×</button></header>
   <div class="body">
     <div class="card">
@@ -1431,6 +1502,7 @@ function drawReq(d){
         ${!closed ? `<button class="btn sm" id="fuBtn" ${outstanding?'':'disabled'}>Send follow-up${outstanding?` (${outstanding})`:''}</button>` : ''}
         ${!closed && !d.lastEmailed ? `<button class="btn sm ghost" id="rsBtn">Send request email</button>` : ''}
         ${!closed && d.lastEmailed ? `<button class="btn sm ghost" id="rsBtn" ${outstanding?'':'disabled'}>Resend original</button>` : ''}
+        ${!closed && msaOpen ? `<button class="btn sm ghost" id="msaFuBtn" title="Emails the BP about the agreement only. Their link opens to just the agreement.">✍️ Send MSA only</button>` : ''}
         ${!closed ? `<button class="btn sm ghost" id="adBtn">＋ Add documents</button>` : ''}
         <button class="btn sm ghost" id="cpBtn">Copy BP link</button>
         <button class="btn sm ghost" id="clBtn">${closed ? 'Reopen' : 'Close request'}</button>
@@ -1463,6 +1535,7 @@ function drawReq(d){
     } catch(e){ toast(e.message, true); btn.disabled = false; }
   };
   const fu = $('#fuBtn'); if (fu) fu.onclick = () => confirm(`Send a follow-up email to ${d.email} listing ${outstanding} outstanding item${outstanding>1?'s':''}?`) && act(fu, () => sapi('followUp', { id:d.id }), 'Follow-up sent 📨');
+  const mf = $('#msaFuBtn'); if (mf) mf.onclick = () => confirm(`Email ${d.email} about the Build Partner Agreement only?\n\nTheir link will open to just the agreement, so they can sign it right away.`) && act(mf, () => sapi('msaFollowUp', { id:d.id }), 'Agreement reminder sent 📨');
   const rs = $('#rsBtn'); if (rs) rs.onclick = () => confirm(`Send the request email to ${d.email}?`) && act(rs, () => sapi('resend', { id:d.id }), 'Request email sent 📨');
   const me = $('#msaEdit'); if (me) me.onclick = e => {
     e.preventDefault();
@@ -1539,6 +1612,7 @@ function drawReq(d){
 /* ===== Router ===== */
 const params = new URLSearchParams(location.search);
 const TOKEN = params.get('t');
+const ONLY = params.get('only');
 if (API_URL.indexOf('PASTE_') === 0) app.innerHTML = '<div class="card narrow"><h2>Almost there</h2><p>Paste your Apps Script Web App URL into <b>API_URL</b> in index.html.</p></div>';
 else if (TOKEN) bpView();
 else staffBoot();
