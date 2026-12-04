@@ -411,24 +411,23 @@ const Agr = {
   }
 };
 
-/* ----- Certificate of Completion (last page of the fully executed BP Agreement) ----- */
+/* ----- Certificate of Completion (added as the last page of documents signed online) ----- */
 const Cert = {
   async inflate(u8){
     if (typeof DecompressionStream === 'undefined') return null;
     try { const ds = new DecompressionStream('deflate'); return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer()); } catch (e) { return null; }
   },
-  /** Reads the "signed electronically by …" lines the portal printed on the agreement. */
-  async signedLines(doc){
+  /** Text the portal printed on the PDF (audit lines, "Authorized by" rows…), read back from the page content. */
+  async pdfText(doc){
     const { PDFArray, PDFRawStream, PDFName } = PDFLib, out = [];
-    const idx = [AG_LAYOUT.audit.page, doc.getPageCount() - 1].filter((v, i, a) => v >= 0 && v < doc.getPageCount() && a.indexOf(v) === i);
-    for (const pi of idx) {
-      let c = doc.getPage(pi).node.Contents(); if (!c) continue;
+    for (let pi = 0; pi < doc.getPageCount(); pi++) {
+      const c = doc.getPage(pi).node.Contents(); if (!c) continue;
       const list = c instanceof PDFArray ? c.asArray() : [c];
       for (const ref of list) {
         const st = doc.context.lookup(ref); if (!(st instanceof PDFRawStream)) continue;
         const f = st.dict.get(PDFName.of('Filter'));
         let bytes = st.contents; if (f && String(f) === '/FlateDecode') bytes = await Cert.inflate(bytes); if (!bytes || bytes.length > 3e6) continue;
-        const txt = new TextDecoder('latin1').decode(bytes);
+        const txt = new TextDecoder('latin1').decode(bytes); if (txt.indexOf('Tj') < 0) continue;
         const parts = []; txt.replace(/<([0-9A-Fa-f\s]+)>\s*Tj|\(((?:\\.|[^\\)])*)\)\s*Tj/g, (m, h, l) => {
           if (h) { const x = h.replace(/\s/g, ''); let t = ''; for (let k = 0; k + 1 < x.length; k += 2) t += String.fromCharCode(parseInt(x.substr(k, 2), 16)); parts.push(t); }
           else parts.push(l.replace(/\\(.)/g, '$1'));
@@ -437,10 +436,15 @@ const Cert = {
         out.push(parts.join(' '));
       }
     }
-    const all = out.join(' ').replace(/\s+/g, ' ');
+    return out.join(' ').replace(/\s+/g, ' ');
+  },
+  async signedLines(doc){
+    const all = await Cert.pdfText(doc);
     const bp = all.match(/Build Partner: signed electronically by (.+?) \(typed signature\) on (.+?) via the GoodPWR/);
     const gp = all.match(/GOODPWR Solar: countersigned electronically by (.+?) on (.+?)\./);
-    return { bpName: bp ? bp[1] : '', bpStamp: bp ? bp[2] : '', gpName: gp ? gp[1] : '', gpStamp: gp ? gp[2] : '' };
+    const any = all.match(/Signed electronically by (.+?) on (.+?) via the GoodPWR/);
+    const ach = all.match(/Authorized by (.+?) Authorized at (.+?) (?:Verification|ACH|Signed by|$)/);
+    return { bpName: bp ? bp[1] : any ? any[1] : ach ? ach[1] : '', bpStamp: bp ? bp[2] : any ? any[2] : ach ? ach[2] : '', gpName: gp ? gp[1] : '', gpStamp: gp ? gp[2] : '' };
   },
   async sha256(u8){ try { const h = new Uint8Array(await crypto.subtle.digest('SHA-256', u8)); return [...h].map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase(); } catch (e) { return ''; } },
   when(iso, tz){
@@ -448,55 +452,72 @@ const Cert = {
     try { return new Date(iso).toLocaleString('en-US', { timeZone: tz || undefined, month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }); }
     catch (e) { return new Date(iso).toLocaleString('en-US'); }
   },
-  /** Adds the certificate page. d = msaCertData + { gpName, gpEmail, gpSignedAt } for a countersign happening now. */
-  async append(bytes, d){
-    const { PDFDocument, StandardFonts, rgb } = PDFLib;
-    const doc = await PDFDocument.load(bytes), pages = doc.getPageCount();
-    const found = await Cert.signedLines(doc), hash = await Cert.sha256(bytes);
+  /** Draws the certificate page. spec: { subtitle, rows:[[k,v]], signers:[{role,name,email,at,method}], history:[[iso,text]], tz, note } */
+  async draw(doc, spec){
+    const { StandardFonts, rgb } = PDFLib;
     const R = await doc.embedFont(StandardFonts.Helvetica), B = await doc.embedFont(StandardFonts.HelveticaBold);
     const page = doc.addPage([612, 792]), ink = rgb(0.1, 0.1, 0.1), grey = rgb(0.42, 0.42, 0.42), line = rgb(0.82, 0.82, 0.82), gold = rgb(0.96, 0.64, 0);
     const L = 48, W = 516; let y = 744;
-    const txt = (t, x, yy, o = {}) => page.drawText(String(t == null ? '' : t), { x, y: yy, size: o.size || 9.5, font: o.bold ? B : R, color: o.color || ink, maxWidth: o.max || W });
-    const fit = (t, max, size, font) => { t = String(t || ''); while (t.length > 3 && font.widthOfTextAtSize(t, size) > max) t = t.slice(0, -2); return t; };
+    const txt = (t, x, yy, o = {}) => page.drawText(String(t == null ? '' : t), { x, y: yy, size: o.size || 9.5, font: o.bold ? B : R, color: o.color || ink });
+    const wrapT = (t, max, size) => { const out = []; let cur = ''; String(t || '').split(' ').forEach(w => { const n = cur ? cur + ' ' + w : w; if (R.widthOfTextAtSize(n, size) > max && cur) { out.push(cur); cur = w; } else cur = n; }); if (cur) out.push(cur); return out.length ? out : ['']; };
     page.drawRectangle({ x: 0, y: 772, width: 612, height: 20, color: gold });
     txt('GOODPWR SOLAR', L, y, { bold: true, size: 10, color: grey }); y -= 26;
     txt('Certificate of Completion', L, y, { bold: true, size: 22 }); y -= 18;
-    txt('Build Partner Agreement · electronic signature record', L, y, { size: 10.5, color: grey }); y -= 26;
+    txt(spec.subtitle, L, y, { size: 10.5, color: grey }); y -= 26;
     const section = t => { page.drawLine({ start: { x: L, y: y + 4 }, end: { x: L + W, y: y + 4 }, thickness: 0.8, color: line }); y -= 14; txt(t.toUpperCase(), L, y, { bold: true, size: 9, color: grey }); y -= 16; };
-    const wrapT = (t, max, size) => { const out = []; let cur = ''; String(t || '').split(' ').forEach(w => { const n = cur ? cur + ' ' + w : w; if (R.widthOfTextAtSize(n, size) > max && cur) { out.push(cur); cur = w; } else cur = n; }); if (cur) out.push(cur); return out; };
-    const row = (k, v) => { txt(k, L, y, { color: grey }); const ls = wrapT(v, W - 150, 9.5); ls.forEach((t, i) => { txt(t, L + 150, y); y -= i < ls.length - 1 ? 12 : 15; }); };
+    const row = (k, v, size) => { txt(k, L, y, { color: grey }); const ls = wrapT(v, W - 150, size || 9.5); ls.forEach((t, i) => { txt(t, L + 150, y, { size: size || 9.5 }); y -= i < ls.length - 1 ? 12 : 15; }); };
     section('Document');
-    row('Document', 'GoodPWR Solar Build Partner Agreement');
-    row('Build Partner', d.bp); row('Request ID', d.id);
-    row('Pages', pages + ' (plus this certificate)');
-    row('Status', 'Completed: signed by both parties');
-    if (hash) { txt('Document fingerprint', L, y, { color: grey }); txt('SHA-256  ' + hash.slice(0, 32), L + 150, y, { size: 8.5 }); y -= 12; txt(hash.slice(32), L + 150 + R.widthOfTextAtSize('SHA-256  ', 8.5), y, { size: 8.5 }); y -= 18; }
-    y -= 6; section('Signers');
-    const signer = (role, name, email, at, method) => {
-      txt(role, L, y, { bold: true, size: 10 }); y -= 14;
-      row('Name', name || '—'); row('Email', email || '—'); row('Signed', at); row('Method', method); y -= 6;
-    };
-    signer('Build Partner', found.bpName || d.contact, d.email, found.bpStamp || Cert.when(d.bpSignedAt, d.tz), 'Typed signature, signed online through the GoodPWR Solar Build Partner portal (secure link sent to ' + (d.email || 'the Build Partner') + ')');
-    signer('GoodPWR Solar', found.gpName || d.gpName, d.gpEmail, Cert.when(d.gpSignedAt, d.tz), 'Typed signature, countersigned in the GoodPWR Solar Build Partner Desk after verifying a one-time code sent to the signer\'s work email');
+    spec.rows.forEach(([k, v, sz]) => row(k, v, sz));
+    y -= 6; section(spec.signers.length > 1 ? 'Signers' : 'Signer');
+    spec.signers.forEach(g => { txt(g.role, L, y, { bold: true, size: 10 }); y -= 14; row('Name', g.name || '—'); row('Email', g.email || '—'); row('Signed', g.at || '—'); row('Method', g.method); y -= 6; });
     y -= 2; section('History');
-    const ev = [['Agreement sent to Build Partner', d.sentAt, d.sentTo ? 'to ' + d.sentTo : ''],
-                ['Signed by Build Partner', d.bpSignedAt, found.bpName || d.contact],
-                ['Reviewed and approved by Compliance', d.approvedAt, d.approvedBy],
-                ['Countersigned by GoodPWR Solar', d.gpSignedAt, found.gpName || d.gpName],
-                ['Certificate generated', new Date().toISOString(), '']];
-    ev.forEach(([what, at, who]) => { txt(Cert.when(at, d.tz), L, y, { color: grey, size: 9 }); txt(fit(what + (who ? ' · ' + who : ''), W - 170, 9.5, R), L + 170, y); y -= 15; });
+    spec.history.forEach(([at, what]) => { txt(Cert.when(at, spec.tz), L, y, { color: grey, size: 9 }); const ls = wrapT(what, W - 170, 9.5); ls.forEach((t, i) => { txt(t, L + 170, y); y -= i < ls.length - 1 ? 12 : 15; }); });
     y -= 10; page.drawLine({ start: { x: L, y }, end: { x: L + W, y }, thickness: 0.8, color: line }); y -= 16;
-    txt('This certificate was generated from the GoodPWR Solar Build Partner portal records. Times are shown in ' + (d.tz || 'local time') + '.', L, y, { size: 8, color: grey }); y -= 11;
-    txt('The fingerprint identifies the signed agreement on the pages before this certificate. Questions: compliance@getgoodpwr.com', L, y, { size: 8, color: grey });
+    [('This certificate was generated from the GoodPWR Solar Build Partner portal records. Times are shown in ' + (spec.tz || 'local time') + '.'),
+     'The fingerprint identifies the signed document on the pages before this certificate. Questions: compliance@getgoodpwr.com'].concat(spec.note ? [spec.note] : [])
+      .forEach(t => wrapT(t, W, 8).forEach(ln => { txt(ln, L, y, { size: 8, color: grey }); y -= 11; }));
+  },
+  fp: hash => hash ? 'SHA-256 ' + hash : '',
+  /** BP Agreement: both signers. d = msaCertData (+ gpName/gpEmail/gpSignedAt when countersigning now). */
+  async append(bytes, d){
+    const doc = await PDFLib.PDFDocument.load(bytes), pages = doc.getPageCount();
+    const found = await Cert.signedLines(doc), hash = await Cert.sha256(bytes);
+    const bpName = found.bpName || d.contact, gpName = found.gpName || d.gpName;
+    await Cert.draw(doc, { tz: d.tz, subtitle: 'Build Partner Agreement · electronic signature record',
+      rows: [['Document', 'GoodPWR Solar Build Partner Agreement'], ['Build Partner', d.bp], ['Request ID', d.id], ['Pages', pages + ' (plus this certificate)'], ['Status', 'Completed: signed by both parties'], ['Document fingerprint', Cert.fp(hash), 8.5]],
+      signers: [
+        { role: 'Build Partner', name: bpName, email: d.email, at: found.bpStamp || Cert.when(d.bpSignedAt, d.tz), method: 'Typed signature, signed online through the GoodPWR Solar Build Partner portal (secure link sent to ' + (d.email || 'the Build Partner') + ')' },
+        { role: 'GoodPWR Solar', name: gpName, email: d.gpEmail, at: Cert.when(d.gpSignedAt, d.tz), method: 'Typed signature, countersigned in the GoodPWR Solar Build Partner Desk after verifying a one-time code sent to the signer\'s work email' }],
+      history: [[d.sentAt, 'Agreement sent to Build Partner' + (d.sentTo ? ' · to ' + d.sentTo : '')], [d.bpSignedAt, 'Signed by Build Partner · ' + bpName],
+        [d.approvedAt, 'Reviewed and approved by Compliance' + (d.approvedBy ? ' · ' + d.approvedBy : '')], [d.gpSignedAt, 'Countersigned by GoodPWR Solar · ' + gpName], [new Date().toISOString(), 'Certificate generated']] });
     return doc.save();
   },
-  /** Back-fill: download the executed agreement, add the certificate, save it to the BP folder. */
+  /** W-9, Code of Conduct, ACH: the Build Partner is the only signer. */
+  async single(bytes, d){
+    const doc = await PDFLib.PDFDocument.load(bytes), pages = doc.getPageCount();
+    const found = d.signer ? { bpName: d.signer, bpStamp: '' } : await Cert.signedLines(doc), hash = await Cert.sha256(bytes);
+    const name = found.bpName || d.contact || '';
+    const hist = [[d.sentAt, 'Secure link emailed to Build Partner · ' + (d.email || '')], [d.signedAt, 'Signed and submitted by Build Partner · ' + name]];
+    if (d.approvedAt) hist.push([d.approvedAt, 'Reviewed and approved by Compliance' + (d.approvedBy ? ' · ' + d.approvedBy : '')]);
+    hist.push([new Date().toISOString(), 'Certificate generated']);
+    await Cert.draw(doc, { tz: d.tz, subtitle: d.title + ' · electronic signature record',
+      rows: [['Document', d.title], ['Build Partner', d.bp], ['Request ID', d.id], ['Pages', pages + ' (plus this certificate)'], ['Status', 'Completed: signed by the Build Partner'], ['Document fingerprint', Cert.fp(hash), 8.5]],
+      signers: [{ role: 'Build Partner', name, email: d.email, at: found.bpStamp || Cert.when(d.signedAt, d.tz), method: (d.method || 'Electronic signature') + ', signed online through the GoodPWR Solar Build Partner portal (secure link sent to ' + (d.email || 'the Build Partner') + ')' }],
+      history: hist, note: d.key === 'ach' ? 'Bank details are not repeated on this certificate.' : '' });
+    return doc.save();
+  },
+  u8(b64){ const bin = atob(b64), u8 = new Uint8Array(bin.length); for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k); return u8; },
+  /** Staff back-fill: BP Agreement (fully executed). */
   async addTo(id){
     await loadPdfLib();
     const d = await sapi('msaCertData', { id, withFile: true });
-    const bin = atob(d.data), u8 = new Uint8Array(bin.length); for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
-    const out = await Cert.append(u8, d);
-    return sapi('msaCertSave', { id, data: u8ToB64(out) });
+    return sapi('msaCertSave', { id, data: u8ToB64(await Cert.append(Cert.u8(d.data), d)) });
+  },
+  /** Staff back-fill: W-9, Code of Conduct, ACH signed before certificates existed. */
+  async addDoc(id, key){
+    await loadPdfLib();
+    const d = await sapi('certDocData', { id, key });
+    return sapi('certDocSave', { id, key, data: u8ToB64(await Cert.single(Cert.u8(d.data), d)) });
   }
 };
 
@@ -751,8 +772,18 @@ function openForm(key){
     const btn = $('#fsBtn'); btn.disabled = true; btn.textContent = 'Creating your signed PDF…';
     try {
       await loadPdfLib();
-      const bytes = await F.build();
-      const file = new File([bytes], F.title.replace(/[^\w &-]/g, '') + ' (signed online).pdf', { type: 'application/pdf' });
+      let bytes = await F.build(), suffix = ' (signed online).pdf';
+      if (key !== 'msa') {
+        try {
+          btn.textContent = 'Adding the certificate…';
+          const info = await api('certInfo', { token: TOKEN });
+          const signer = { w9: () => $('#w_signer').value.trim(), coc: () => $('#c_name').value.trim(), ach: () => $('#a_by').value.trim() + ', ' + $('#a_title').value.trim() }[key];
+          bytes = await Cert.single(bytes, Object.assign(info, { key, title: F.title, signer: signer ? signer() : '', signedAt: new Date().toISOString(),
+            method: F.sig && F.sig.method ? F.sig.method() : 'Electronic signature' }));
+          suffix = ' (signed online, with certificate).pdf';
+        } catch (ce) { console.warn('certificate skipped', ce); }
+      }
+      const file = new File([bytes], F.title.replace(/[^\w &-]/g, '') + suffix, { type: 'application/pdf' });
       closeDrawer();
       await uploadFiles(key, [file]);
     } catch(ex){ $('#fsErr').textContent = ex.message || 'Something went wrong. Please try again.'; btn.disabled = false; btn.textContent = 'Sign & submit'; }
@@ -855,7 +886,8 @@ function listPane(){
   const keepQ = $('#q') ? $('#q').value : '', keepF = $('#fs') ? $('#fs').value : '';
   p.innerHTML = `<div class="filters"><input type="search" id="q" placeholder="Search BP, contact or email">
     <select id="fs"><option value="">All statuses</option><option value="open">Open (needs docs)</option><option>Complete</option><option>Approved</option><option>Closed</option></select>
-    <button class="btn ghost" id="msaRepBtn" style="white-space:nowrap">📋 MSA report</button></div>
+    <button class="btn ghost" id="msaRepBtn" style="white-space:nowrap">📋 MSA report</button>
+    <button class="btn ghost" id="certBtn" style="white-space:nowrap">📜 Certificates</button></div>
     <div id="rl"></div>`;
   $('#q').value = keepQ; $('#fs').value = keepF;
   const draw = () => {
@@ -874,6 +906,38 @@ function listPane(){
   };
   $('#q').oninput = draw; $('#fs').onchange = draw; draw();
   $('#msaRepBtn').onclick = openMsaReport;
+  $('#certBtn').onclick = openCertCenter;
+}
+
+/* ----- Certificates: add a Certificate of Completion to documents signed before certificates existed ----- */
+async function openCertCenter(){
+  openDrawer('Certificates of Completion', 'Loading…', '<div class="center" style="padding-top:60px"><span class="spin"></span></div>');
+  let t; try { t = await sapi('certTargets'); } catch(e){ return openDrawer('Certificates of Completion', '', `<p>${esc(e.message)}</p>`); }
+  const groups = {}; t.forEach(x => (groups[x.label] = groups[x.label] || []).push(x));
+  const body = `
+    <div class="card"><p style="margin:0">New documents signed online get their certificate automatically. These were signed before that, so they don't have one yet.</p>
+      <p class="muted" style="margin:8px 0 0">Each gets a new copy with the certificate as its last page, saved to the BP's folder. The current copy moves to "Archived (replaced)". Nothing is emailed.</p></div>
+    ${t.length ? `<div class="footer-acts" style="margin-bottom:12px"><button class="btn" id="cAll">Add certificates to all ${t.length}</button><span class="muted" id="cProg"></span></div>` : '<div class="card"><b>✓ All signed documents have a certificate.</b></div>'}
+    ${Object.keys(groups).map(g => `<div class="card"><div style="display:flex;justify-content:space-between;margin-bottom:6px"><b>${esc(g)}</b><b>${groups[g].length}</b></div>
+      ${groups[g].map(x => `<div class="di" style="display:flex;justify-content:space-between;align-items:center;gap:10px"><a href="#" data-open="${esc(x.id)}">${esc(x.bp)}</a><button class="btn sm ghost" data-c="${esc(x.id)}" data-k="${esc(x.key)}" data-kind="${esc(x.kind)}">📜 Add</button></div>`).join('')}</div>`).join('')}`;
+  openDrawer('Certificates of Completion', t.length ? t.length + ' document' + (t.length > 1 ? 's' : '') + ' without a certificate' : 'All up to date', body);
+  const run = x => x.kind === 'msa' ? Cert.addTo(x.id) : Cert.addDoc(x.id, x.key);
+  drawer.querySelectorAll('[data-open]').forEach(a => a.onclick = e => { e.preventDefault(); openReq(a.dataset.open); });
+  drawer.querySelectorAll('[data-c]').forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Adding…';
+    try { await run({ id: b.dataset.c, key: b.dataset.k, kind: b.dataset.kind }); b.textContent = '✓ Added'; } catch(e){ toast(e.message, true); b.disabled = false; b.textContent = '📜 Add'; }
+  });
+  const all = $('#cAll'); if (all) all.onclick = async () => {
+    if (!confirm(`Add a Certificate of Completion to ${t.length} document${t.length > 1 ? 's' : ''}? Keep this page open until it finishes.`)) return;
+    all.disabled = true; let ok = 0; const fails = [];
+    for (const x of t) {
+      $('#cProg').textContent = `${ok + fails.length + 1} of ${t.length}: ${x.bp} · ${x.label}…`;
+      try { await run(x); ok++; const b = drawer.querySelector(`[data-c="${CSS.escape(x.id)}"][data-k="${CSS.escape(x.key)}"]`); if (b) { b.disabled = true; b.textContent = '✓ Added'; } }
+      catch(e){ fails.push(x.bp + ' · ' + x.label + ' (' + e.message + ')'); }
+    }
+    $('#cProg').textContent = `Done: ${ok} added${fails.length ? ', ' + fails.length + ' failed' : ''}.`;
+    if (fails.length) toast('Could not add: ' + fails.join('; '), true); else toast('Certificates added 📜');
+  };
 }
 
 /* ----- BP Agreement (MSA) report ----- */
