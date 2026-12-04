@@ -756,6 +756,7 @@ dialog.drawer::backdrop{background:rgba(34,32,29,.45)}
         <div class="toolbar">
           <input class="input" type="search" id="s-q" placeholder="Search name, email, company, reference…" aria-label="Search">
           <select class="select" id="s-status" aria-label="Filter by status"><option value="">All statuses</option></select>
+          <button type="button" class="btn btn-ghost" id="s-certs" style="white-space:nowrap">📜 Certificates</button>
         </div>
         <div id="s-list" aria-live="polite"></div>
         <div class="pager" id="s-pager"></div>
@@ -3518,6 +3519,106 @@ const StaffAuth = {
   }
 };
 
+/* ============================================================================
+   CERTIFICATE OF COMPLETION — last page of every document signed online
+   (online W-9, Workers Comp affidavit, background check authorization, fully executed BP Agreement)
+   ============================================================================ */
+const Cert = {
+  async inflate(u8) {
+    if (typeof DecompressionStream === 'undefined') return null;
+    try { return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()); } catch (e) { return null; }
+  },
+  async pdfText(PL, doc) {
+    const out = [];
+    for (let pi = 0; pi < doc.getPageCount(); pi++) {
+      const c = doc.getPage(pi).node.Contents(); if (!c) continue;
+      for (const ref of (c instanceof PL.PDFArray ? c.asArray() : [c])) {
+        const st = doc.context.lookup(ref); if (!(st instanceof PL.PDFRawStream)) continue;
+        const f = st.dict.get(PL.PDFName.of('Filter'));
+        let b = st.contents; if (f && String(f) === '/FlateDecode') b = await Cert.inflate(b); if (!b || b.length > 3e6) continue;
+        const t = new TextDecoder('latin1').decode(b); if (t.indexOf('Tj') < 0) continue;
+        const parts = []; t.replace(/<([0-9A-Fa-f\s]+)>\s*Tj|\(((?:\\.|[^\\)])*)\)\s*Tj/g, (m, h, l) => {
+          if (h) { const x = h.replace(/\s/g, ''); let s = ''; for (let k = 0; k + 1 < x.length; k += 2) s += String.fromCharCode(parseInt(x.substr(k, 2), 16)); parts.push(s); } else parts.push(l.replace(/\\(.)/g, '$1'));
+          return m;
+        });
+        out.push(parts.join(' '));
+      }
+    }
+    return out.join(' ').replace(/\s+/g, ' ');
+  },
+  async sha256(u8) { try { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', u8))].map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase(); } catch (e) { return ''; } },
+  when(iso, tz) {
+    if (!iso) return '';
+    try { return new Date(iso).toLocaleString('en-US', { timeZone: tz || undefined, month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }); }
+    catch (e) { return new Date(iso).toLocaleString('en-US'); }
+  },
+  TITLES: { w9: 'Form W-9', wca: 'Workers Compensation Exemption Affidavit', bgc: 'Background Check Authorization', agreement: 'GOODPWR Solar Build Partner Agreement' },
+  /** Adds the certificate page. cd = certData from the server; doc = one of cd.docs (or {kind:'agreement'} when countersigning now). */
+  async add(bytes, cd, d, now) {
+    const PL = await W9.lib(), { PDFDocument, StandardFonts, rgb } = PL, tz = cd.tz;
+    const doc = await PDFDocument.load(bytes), pages = doc.getPageCount(), hash = await Cert.sha256(bytes), text = await Cert.pdfText(PL, doc);
+    const m = text.match(/Build Partner: signed electronically by (.+?) \(typed signature\) on (.+?) via the GoodPWR/i) || text.match(/Signed electronically by (.+?) \(typed signature\) on (.+?) via the GoodPWR/i);
+    const kind = d.kind, isAg = kind === 'agreement';
+    const bpName = (m && m[1]) || (isAg ? cd.agBpSigner : kind === 'bgc' ? cd.bgcName : '') || cd.signerName || cd.contact;
+    const bpAt = isAg ? (cd.agBpSignedAt || cd.submittedAt) : (d.createdAt || cd.submittedAt);
+    const R = await doc.embedFont(StandardFonts.Helvetica), B = await doc.embedFont(StandardFonts.HelveticaBold);
+    const page = doc.addPage([612, 792]), ink = rgb(0.1, 0.1, 0.1), grey = rgb(0.42, 0.42, 0.42), line = rgb(0.82, 0.82, 0.82), gold = rgb(0.96, 0.64, 0);
+    const L = 48, W = 516; let y = 744;
+    const txt = (t, x, yy, o = {}) => page.drawText(String(t == null ? '' : t), { x, y: yy, size: o.size || 9.5, font: o.bold ? B : R, color: o.color || ink });
+    const wrap = (t, max, size) => { const o = []; let cur = ''; String(t || '').split(' ').forEach(w => { const n = cur ? cur + ' ' + w : w; if (R.widthOfTextAtSize(n, size) > max && cur) { o.push(cur); cur = w; } else cur = n; }); if (cur) o.push(cur); return o.length ? o : ['']; };
+    const row = (k, v, sz) => { if (!v) return; txt(k, L, y, { color: grey }); const ls = wrap(v, W - 150, sz || 9.5); ls.forEach((t, i) => { txt(t, L + 150, y, { size: sz || 9.5 }); y -= i < ls.length - 1 ? 12 : 15; }); };
+    const section = t => { page.drawLine({ start: { x: L, y: y + 4 }, end: { x: L + W, y: y + 4 }, thickness: 0.8, color: line }); y -= 14; txt(t.toUpperCase(), L, y, { bold: true, size: 9, color: grey }); y -= 16; };
+    const W_ = iso => Cert.when(iso, tz);
+    page.drawRectangle({ x: 0, y: 772, width: 612, height: 20, color: gold });
+    txt('GOODPWR SOLAR', L, y, { bold: true, size: 10, color: grey }); y -= 26;
+    txt('Certificate of Completion', L, y, { bold: true, size: 22 }); y -= 18;
+    txt(Cert.TITLES[kind] + ' · electronic signature record', L, y, { size: 10.5, color: grey }); y -= 26;
+    section('Document');
+    row('Document', Cert.TITLES[kind] + (isAg && cd.agVersion ? ' (' + cd.agVersion + ')' : ''));
+    row('Build Partner', cd.business); row('Reference ID', cd.id + (d.docId ? ' · ' + d.docId : ''));
+    row('Pages', pages + ' (plus this certificate)');
+    row('Status', isAg ? 'Completed: signed by both parties' : 'Completed: signed by the Build Partner');
+    if (hash) row('Document fingerprint', 'SHA-256 ' + hash, 8.5);
+    if (hash && d.sha) row('Integrity', d.sha.toUpperCase() === hash ? 'Matches the fingerprint recorded when the document was stored' : 'Recorded fingerprint: ' + d.sha.toUpperCase(), 8.5);
+    y -= 6; section(isAg ? 'Signers' : 'Signer');
+    txt('Build Partner', L, y, { bold: true, size: 10 }); y -= 14;
+    row('Name', bpName + (cd.signerTitle && bpName === cd.signerName ? ', ' + cd.signerTitle : ''));
+    row('Email', cd.email);
+    row('Signed', W_(bpAt));
+    row('Identity check', cd.verifiedAt ? 'Email confirmed with a one-time code sent to ' + cd.email + ' on ' + W_(cd.verifiedAt) : 'Secure invitation link sent to ' + cd.email);
+    row('Consent', cd.consentAt ? 'Agreed to use electronic records and signatures' + (cd.consentVersion ? ' (' + cd.consentVersion + ')' : '') + ' on ' + W_(cd.consentAt) : '');
+    row('Intent', cd.intentAt ? 'Confirmed the intent to sign electronically on ' + W_(cd.intentAt) : '');
+    row('Method', 'Typed signature, signed online through the GoodPWR Solar Build Partner Portal'); y -= 6;
+    if (isAg) {
+      const gpName = (now && now.name) || cd.csName, gpEmail = (now && now.email) || cd.csEmail, gpAt = (now && now.at) || cd.csAt;
+      txt('GoodPWR Solar', L, y, { bold: true, size: 10 }); y -= 14;
+      row('Name', gpName); row('Email', gpEmail); row('Signed', W_(gpAt));
+      row('Method', 'Typed signature, countersigned in the GoodPWR Solar staff dashboard after signing in with a one-time code sent to the signer\'s work email'); y -= 6;
+    }
+    y -= 2; section('History');
+    const hist = [[cd.inviteSentAt, 'Invitation sent to ' + cd.email + (cd.sentBy ? ' by ' + cd.sentBy : '')], [cd.openedAt, 'Invitation opened'],
+      [cd.verifiedAt, 'Email confirmed with one-time code'], [cd.consentAt, 'Consent to electronic records and signatures'], [cd.intentAt, 'Intent to sign electronically confirmed'],
+      [bpAt, (isAg ? 'BP Agreement signed by Build Partner · ' : 'Signed and submitted by Build Partner · ') + bpName]];
+    if (!isAg && d.status === 'Approved' && d.reviewedAt) hist.push([d.reviewedAt, 'Reviewed and approved' + (d.reviewedBy ? ' · ' + d.reviewedBy : '')]);
+    if (isAg) hist.push([(now && now.at) || cd.csAt, 'Countersigned by GoodPWR Solar · ' + ((now && now.name) || cd.csName)]);
+    hist.push([new Date().toISOString(), 'Certificate generated']);
+    hist.filter(h => h[0]).sort((a, b) => new Date(a[0]) - new Date(b[0])).forEach(([at, what]) => { txt(W_(at), L, y, { color: grey, size: 9 }); const ls = wrap(what, W - 170, 9.5); ls.forEach((t, i) => { txt(t, L + 170, y); y -= i < ls.length - 1 ? 12 : 15; }); });
+    y -= 10; page.drawLine({ start: { x: L, y }, end: { x: L + W, y }, thickness: 0.8, color: line }); y -= 16;
+    ['This certificate was generated from the GoodPWR Solar Build Partner Portal records (application, invitation and tamper-evident audit log). Times are shown in ' + (tz || 'local time') + '.',
+     'The fingerprint identifies the signed document on the pages before this certificate.'].forEach(t => wrap(t, W, 8).forEach(ln => { txt(ln, L, y, { size: 8, color: grey }); y -= 11; }));
+    return doc.save();
+  },
+  u8(b64) { const bin = atob(b64), u = new Uint8Array(bin.length); for (let k = 0; k < bin.length; k++) u[k] = bin.charCodeAt(k); return u; },
+  /** Staff: add the certificate to one stored document. */
+  async addToDoc(id, docId, cd) {
+    cd = cd || await Staff.run('certData', { id });
+    const d = cd.docs.find(x => x.docId === docId); if (!d) throw new Error('Document not found.');
+    const f = await Staff.run('certDoc', { id, docId });
+    const out = await Cert.add(Cert.u8(f.data), cd, Object.assign({}, d, { sha: d.sha || f.sha }));
+    return Staff.run('certSave', { id, docId, pdfBase64: Agr.toB64(out) });
+  }
+};
+
 const Staff = {
   tab: 'invites', page: 1, q: '', status: '', meta: null, current: null,
 
@@ -3568,6 +3669,7 @@ const Staff = {
     $('#s-refresh').addEventListener('click', () => { this.loadOverview(); this.loadList(); });
     $$('.tabs [data-tab]').forEach(b => b.addEventListener('click', () => this.switchTab(b.dataset.tab)));
     let qt; $('#s-q').addEventListener('input', e => { clearTimeout(qt); qt = setTimeout(() => { this.q = e.target.value; this.page = 1; this.loadList(); }, 300); });
+    $('#s-certs').addEventListener('click', () => this.openCertCenter());
     $('#s-status').addEventListener('change', e => { this.status = e.target.value; this.page = 1; this.loadList(); });
     $('#s-pager').addEventListener('click', e => { const b = e.target.closest('[data-page]'); if (b) { this.page = Number(b.dataset.page); this.loadList(); } });
     $('#s-list').addEventListener('click', e => this.onListClick(e));
@@ -3746,6 +3848,47 @@ const Staff = {
     finally { buttonBusy(save, false); }
   },
 
+  async loadCerts(r) {
+    const box = $('#d-cert'); if (!box) return;
+    let cd; try { cd = await this.run('certData', { id: r.id }); } catch (e) { return; }
+    if (!cd.docs.length || !$('#d-cert')) return;
+    const need = cd.docs.filter(d => d.eligible);
+    box.innerHTML = `<div class="panel"><h3>📜 Certificates of Completion</h3>
+      <p class="sub" style="margin:0 0 8px">Documents signed online get a certificate as their last page: who signed, the email they confirmed with a one-time code, consent, intent and the times. The earlier copy moves to an "Archived (replaced)" folder.</p>
+      <dl class="kv">${cd.docs.map(d => `<dt>${esc(d.label)}</dt><dd>${d.hasCert ? '<span style="color:var(--ok);font-weight:700">✓ Certificate added</span>' : d.eligible ? 'No certificate yet' : '—'}</dd>`).join('')}</dl>
+      ${need.length ? `<div class="row" style="margin-top:10px"><button type="button" class="btn btn-dark" id="d-cert-go">Add certificate${need.length > 1 ? 's (' + need.length + ')' : ''}</button></div><div id="d-cert-msg"></div>` : ''}</div>`;
+    const go = $('#d-cert-go'); if (go) go.addEventListener('click', async () => {
+      buttonBusy(go, true, 'Adding…'); const fails = [];
+      for (const d of need) { try { await Cert.addToDoc(r.id, d.docId, cd); } catch (e) { fails.push(d.label + ': ' + (e.message || 'failed')); } }
+      if (fails.length) { $('#d-cert-msg').innerHTML = `<div class="alert err" style="margin-top:8px">${esc(fails.join(' · '))}</div>`; buttonBusy(go, false); }
+      else { toast('Certificates added'); this.openRecord('onboarding', r.id); }
+    });
+  },
+
+  async openCertCenter() {
+    const dlg = $('#s-drawer');
+    $('#d-title').textContent = 'Certificates of Completion'; $('#d-sub').textContent = 'Loading…'; $('#d-body').innerHTML = '<div class="loading"><span class="spin"></span></div>';
+    if (!dlg.open) dlg.showModal();
+    let t; try { t = await this.run('certTargets', {}); } catch (e) { $('#d-sub').textContent = ''; $('#d-body').innerHTML = `<div class="alert err">${esc(e.message)}</div>`; return; }
+    $('#d-sub').textContent = t.length ? t.length + ' signed document' + (t.length > 1 ? 's' : '') + ' without a certificate' : 'All up to date';
+    const by = {}; t.forEach(x => (by[x.id] = by[x.id] || { business: x.business, items: [] }).items.push(x));
+    $('#d-body').innerHTML = `<div class="panel"><p style="margin:0">Fully executed BP Agreements get their certificate automatically when they are countersigned. Everything below was signed before that, or is waiting for one: the online W-9, Workers Comp affidavit and background check authorization.</p>
+      <p class="sub" style="margin:8px 0 0">Each gets a new copy with the certificate as its last page; the earlier copy moves to an "Archived (replaced)" folder. Nothing is emailed.</p>
+      ${t.length ? `<div class="row" style="margin-top:12px"><button type="button" class="btn btn-primary" id="c-all">Add certificates to all ${t.length}</button><span class="sub" id="c-prog"></span></div>` : '<p style="margin:12px 0 0;color:var(--ok);font-weight:700">✓ Every signed document has a certificate.</p>'}</div>
+      ${Object.keys(by).map(id => `<div class="panel"><h3>${esc(by[id].business || id)} <span class="sub" style="font-weight:400">${esc(id)}</span></h3><dl class="kv">${by[id].items.map(x => `<dt>${esc(x.label)}</dt><dd data-c="${esc(x.docId)}">No certificate yet</dd>`).join('')}</dl></div>`).join('')}`;
+    const all = $('#c-all'); if (all) all.addEventListener('click', async () => {
+      if (!confirm('Add a Certificate of Completion to ' + t.length + ' document' + (t.length > 1 ? 's' : '') + '? Keep this window open until it finishes.')) return;
+      buttonBusy(all, true, 'Working…'); let ok = 0; const fails = []; const cds = {};
+      for (const x of t) {
+        $('#c-prog').textContent = ' ' + (ok + fails.length + 1) + ' of ' + t.length + ': ' + (x.business || x.id) + ' · ' + x.label;
+        try { cds[x.id] = cds[x.id] || await this.run('certData', { id: x.id }); await Cert.addToDoc(x.id, x.docId, cds[x.id]); ok++; const c = $(`[data-c="${CSS.escape(x.docId)}"]`); if (c) c.innerHTML = '<span style="color:var(--ok);font-weight:700">✓ Certificate added</span>'; }
+        catch (e) { fails.push((x.business || x.id) + ' · ' + x.label + ' (' + (e.message || 'failed') + ')'); const c = $(`[data-c="${CSS.escape(x.docId)}"]`); if (c) c.textContent = 'Failed: ' + (e.message || ''); }
+      }
+      buttonBusy(all, false); all.disabled = true;
+      $('#c-prog').textContent = ' Done: ' + ok + ' added' + (fails.length ? ', ' + fails.length + ' failed' : '') + '.';
+    });
+  },
+
   renderAgreement(r) {
     const a = r.agreement; if (!a) return '';
     const cell = (l, v) => `<div><small>${esc(l)}</small>${esc(v || '—')}</div>`;
@@ -3854,6 +3997,7 @@ const Staff = {
       const r = await this.run('getRecord', { kind, id });
       this.current = r;
       this.renderRecord(r);
+      if (r.kind === 'onboarding') this.loadCerts(r);
     } catch (err) { $('#d-sub').textContent = ''; $('#d-body').innerHTML = `<div class="alert err">${esc(err.message)}</div>`; }
   },
 
@@ -3884,7 +4028,7 @@ const Staff = {
         <div class="row"><button type="button" class="btn btn-dark" data-act="report">Generate PDF summary</button><a class="btn btn-ghost" href="${esc(r.sheetUrl)}" target="_blank" rel="noopener">Open in database</a></div>
         <div id="d-report"></div>
       </div>
-      ${scNew ? '' : sc}${fin}${docs}${r.kind === 'onboarding' ? this.renderAgreement(r) : ''}
+      ${scNew ? '' : sc}${fin}${docs}${r.kind === 'onboarding' ? this.renderAgreement(r) + '<div id="d-cert"></div>' : ''}
       ${r.sections.map(s => `<div class="panel"><h3>${esc(s.title)}</h3><dl class="kv">${s.rows.map(x => `<dt>${esc(x[0])}</dt><dd>${esc(x[1])}</dd>`).join('')}</dl></div>`).join('')}`;
   },
 
@@ -3941,8 +4085,12 @@ const Staff = {
       if (!confirm('Countersign the BP Agreement for ' + (r.agreement.legalName || r.title) + ' as ' + name + '? The partner will be emailed the fully signed copy.')) return;
       buttonBusy(b, true, 'Signing…');
       try {
-        const bytes = await Agr.makePdf(this.agFinalData(r, name));
-        const res = await this.run('countersignAgreement', { id: r.id, name, pdfBase64: Agr.toB64(bytes) });
+        let bytes = await Agr.makePdf(this.agFinalData(r, name)), withCert = false;
+        try {
+          const cd = await this.run('certData', { id: r.id });
+          bytes = await Cert.add(bytes, cd, { kind: 'agreement' }, { name, email: cd.viewer, at: new Date().toISOString() }); withCert = true;
+        } catch (ce) { console.warn('certificate skipped', ce); }
+        const res = await this.run('countersignAgreement', { id: r.id, name, pdfBase64: Agr.toB64(bytes), withCert });
         toast(res.emailed ? 'Agreement fully signed · copy emailed to the partner' : 'Agreement fully signed');
         this.openRecord('onboarding', r.id);
       } catch (err) { if (box) box.innerHTML = `<div class="alert err" style="margin-top:8px">${esc(err.message)}</div>`; buttonBusy(b, false); }
