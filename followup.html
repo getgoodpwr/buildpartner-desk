@@ -411,6 +411,95 @@ const Agr = {
   }
 };
 
+/* ----- Certificate of Completion (last page of the fully executed BP Agreement) ----- */
+const Cert = {
+  async inflate(u8){
+    if (typeof DecompressionStream === 'undefined') return null;
+    try { const ds = new DecompressionStream('deflate'); return new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer()); } catch (e) { return null; }
+  },
+  /** Reads the "signed electronically by …" lines the portal printed on the agreement. */
+  async signedLines(doc){
+    const { PDFArray, PDFRawStream, PDFName } = PDFLib, out = [];
+    const idx = [AG_LAYOUT.audit.page, doc.getPageCount() - 1].filter((v, i, a) => v >= 0 && v < doc.getPageCount() && a.indexOf(v) === i);
+    for (const pi of idx) {
+      let c = doc.getPage(pi).node.Contents(); if (!c) continue;
+      const list = c instanceof PDFArray ? c.asArray() : [c];
+      for (const ref of list) {
+        const st = doc.context.lookup(ref); if (!(st instanceof PDFRawStream)) continue;
+        const f = st.dict.get(PDFName.of('Filter'));
+        let bytes = st.contents; if (f && String(f) === '/FlateDecode') bytes = await Cert.inflate(bytes); if (!bytes || bytes.length > 3e6) continue;
+        const txt = new TextDecoder('latin1').decode(bytes);
+        const parts = []; txt.replace(/<([0-9A-Fa-f\s]+)>\s*Tj|\(((?:\\.|[^\\)])*)\)\s*Tj/g, (m, h, l) => {
+          if (h) { const x = h.replace(/\s/g, ''); let t = ''; for (let k = 0; k + 1 < x.length; k += 2) t += String.fromCharCode(parseInt(x.substr(k, 2), 16)); parts.push(t); }
+          else parts.push(l.replace(/\\(.)/g, '$1'));
+          return m;
+        });
+        out.push(parts.join(' '));
+      }
+    }
+    const all = out.join(' ').replace(/\s+/g, ' ');
+    const bp = all.match(/Build Partner: signed electronically by (.+?) \(typed signature\) on (.+?) via the GoodPWR/);
+    const gp = all.match(/GOODPWR Solar: countersigned electronically by (.+?) on (.+?)\./);
+    return { bpName: bp ? bp[1] : '', bpStamp: bp ? bp[2] : '', gpName: gp ? gp[1] : '', gpStamp: gp ? gp[2] : '' };
+  },
+  async sha256(u8){ try { const h = new Uint8Array(await crypto.subtle.digest('SHA-256', u8)); return [...h].map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase(); } catch (e) { return ''; } },
+  when(iso, tz){
+    if (!iso) return '—';
+    try { return new Date(iso).toLocaleString('en-US', { timeZone: tz || undefined, month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }); }
+    catch (e) { return new Date(iso).toLocaleString('en-US'); }
+  },
+  /** Adds the certificate page. d = msaCertData + { gpName, gpEmail, gpSignedAt } for a countersign happening now. */
+  async append(bytes, d){
+    const { PDFDocument, StandardFonts, rgb } = PDFLib;
+    const doc = await PDFDocument.load(bytes), pages = doc.getPageCount();
+    const found = await Cert.signedLines(doc), hash = await Cert.sha256(bytes);
+    const R = await doc.embedFont(StandardFonts.Helvetica), B = await doc.embedFont(StandardFonts.HelveticaBold);
+    const page = doc.addPage([612, 792]), ink = rgb(0.1, 0.1, 0.1), grey = rgb(0.42, 0.42, 0.42), line = rgb(0.82, 0.82, 0.82), gold = rgb(0.96, 0.64, 0);
+    const L = 48, W = 516; let y = 744;
+    const txt = (t, x, yy, o = {}) => page.drawText(String(t == null ? '' : t), { x, y: yy, size: o.size || 9.5, font: o.bold ? B : R, color: o.color || ink, maxWidth: o.max || W });
+    const fit = (t, max, size, font) => { t = String(t || ''); while (t.length > 3 && font.widthOfTextAtSize(t, size) > max) t = t.slice(0, -2); return t; };
+    page.drawRectangle({ x: 0, y: 772, width: 612, height: 20, color: gold });
+    txt('GOODPWR SOLAR', L, y, { bold: true, size: 10, color: grey }); y -= 26;
+    txt('Certificate of Completion', L, y, { bold: true, size: 22 }); y -= 18;
+    txt('Build Partner Agreement · electronic signature record', L, y, { size: 10.5, color: grey }); y -= 26;
+    const section = t => { page.drawLine({ start: { x: L, y: y + 4 }, end: { x: L + W, y: y + 4 }, thickness: 0.8, color: line }); y -= 14; txt(t.toUpperCase(), L, y, { bold: true, size: 9, color: grey }); y -= 16; };
+    const wrapT = (t, max, size) => { const out = []; let cur = ''; String(t || '').split(' ').forEach(w => { const n = cur ? cur + ' ' + w : w; if (R.widthOfTextAtSize(n, size) > max && cur) { out.push(cur); cur = w; } else cur = n; }); if (cur) out.push(cur); return out; };
+    const row = (k, v) => { txt(k, L, y, { color: grey }); const ls = wrapT(v, W - 150, 9.5); ls.forEach((t, i) => { txt(t, L + 150, y); y -= i < ls.length - 1 ? 12 : 15; }); };
+    section('Document');
+    row('Document', 'GoodPWR Solar Build Partner Agreement');
+    row('Build Partner', d.bp); row('Request ID', d.id);
+    row('Pages', pages + ' (plus this certificate)');
+    row('Status', 'Completed: signed by both parties');
+    if (hash) { txt('Document fingerprint', L, y, { color: grey }); txt('SHA-256  ' + hash.slice(0, 32), L + 150, y, { size: 8.5 }); y -= 12; txt(hash.slice(32), L + 150 + R.widthOfTextAtSize('SHA-256  ', 8.5), y, { size: 8.5 }); y -= 18; }
+    y -= 6; section('Signers');
+    const signer = (role, name, email, at, method) => {
+      txt(role, L, y, { bold: true, size: 10 }); y -= 14;
+      row('Name', name || '—'); row('Email', email || '—'); row('Signed', at); row('Method', method); y -= 6;
+    };
+    signer('Build Partner', found.bpName || d.contact, d.email, found.bpStamp || Cert.when(d.bpSignedAt, d.tz), 'Typed signature, signed online through the GoodPWR Solar Build Partner portal (secure link sent to ' + (d.email || 'the Build Partner') + ')');
+    signer('GoodPWR Solar', found.gpName || d.gpName, d.gpEmail, Cert.when(d.gpSignedAt, d.tz), 'Typed signature, countersigned in the GoodPWR Solar Build Partner Desk after verifying a one-time code sent to the signer\'s work email');
+    y -= 2; section('History');
+    const ev = [['Agreement sent to Build Partner', d.sentAt, d.sentTo ? 'to ' + d.sentTo : ''],
+                ['Signed by Build Partner', d.bpSignedAt, found.bpName || d.contact],
+                ['Reviewed and approved by Compliance', d.approvedAt, d.approvedBy],
+                ['Countersigned by GoodPWR Solar', d.gpSignedAt, found.gpName || d.gpName],
+                ['Certificate generated', new Date().toISOString(), '']];
+    ev.forEach(([what, at, who]) => { txt(Cert.when(at, d.tz), L, y, { color: grey, size: 9 }); txt(fit(what + (who ? ' · ' + who : ''), W - 170, 9.5, R), L + 170, y); y -= 15; });
+    y -= 10; page.drawLine({ start: { x: L, y }, end: { x: L + W, y }, thickness: 0.8, color: line }); y -= 16;
+    txt('This certificate was generated from the GoodPWR Solar Build Partner portal records. Times are shown in ' + (d.tz || 'local time') + '.', L, y, { size: 8, color: grey }); y -= 11;
+    txt('The fingerprint identifies the signed agreement on the pages before this certificate. Questions: compliance@getgoodpwr.com', L, y, { size: 8, color: grey });
+    return doc.save();
+  },
+  /** Back-fill: download the executed agreement, add the certificate, save it to the BP folder. */
+  async addTo(id){
+    await loadPdfLib();
+    const d = await sapi('msaCertData', { id, withFile: true });
+    const bin = atob(d.data), u8 = new Uint8Array(bin.length); for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
+    const out = await Cert.append(u8, d);
+    return sapi('msaCertSave', { id, data: u8ToB64(out) });
+  }
+};
+
 /* ----- the forms ----- */
 const W9P = 'topmostSubform[0].Page1[0].';
 const FORMS = {
@@ -805,6 +894,7 @@ async function openMsaReport(){
   openDrawer('BP Agreement report', 'Loading…', '<div class="center" style="padding-top:60px"><span class="spin"></span></div>');
   let r; try { r = await sapi('msaReport'); } catch(e){ return openDrawer('BP Agreement report', '', `<p>${esc(e.message)}</p>`); }
   const recent = r.done.filter(x => daysAgo(x.at) !== null && daysAgo(x.at) <= 30);
+  const needCert = r.done.filter(x => x.canCertify);
   const row = (x, extra, btn) => `<div class="di"><div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start"><a href="#" data-open="${esc(x.id)}"><b>${esc(x.bp)}</b></a>${btn || ''}</div><div class="kv">${extra}</div></div>`;
   const box = (title, n, body, tone) => `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b>${title}</b><span style="font-weight:700;font-size:18px;color:${tone}">${n}</span></div>${body || '<p class="muted" style="margin:0">None</p>'}</div>`;
   const body = `
@@ -814,13 +904,28 @@ async function openMsaReport(){
       `<button class="btn sm ghost" data-remind="${esc(x.id)}" data-email="${esc(x.email)}" data-bp="${esc(x.bp)}">✉️ Send MSA reminder</button>`)).join(''), '#b54708')}
     ${box('🔎 Signed by BP, waiting for review', r.toReview.length, r.toReview.map(x => row(x, `${x.online ? 'Signed online' : 'Uploaded a copy'} ${fmtDate(x.signedAt)} (${ago(x.signedAt)}) · open it to approve`)).join(''), '#175cd3')}
     ${box('✍️ Waiting for countersign', r.toCountersign.length, r.toCountersign.map(x => row(x, `BP signed ${fmtDate(x.signedAt)} · approved ${fmtDate(x.approvedAt)} (${ago(x.approvedAt)})`)).join('') + (r.toCountersign.length && r.signers && r.signers.length ? `<p class="muted" style="margin:8px 0 0">Countersigned by ${esc(r.signers.join(', '))}</p>` : ''), '#6941c6')}
-    ${box('✅ Fully signed (last 30 days)', recent.length, recent.map(x => row(x, `${x.uploaded ? 'Approved (uploaded copy)' : 'Countersigned'} ${fmtDate(x.at)}${x.by ? ' by ' + esc(x.by) : ''}`)).join(''), 'var(--ok)')}
+    ${box('✅ Fully signed (last 30 days)', recent.length, recent.map(x => row(x, `${x.uploaded ? 'Approved (uploaded copy)' : 'Countersigned'} ${fmtDate(x.at)}${x.by ? ' by ' + esc(x.by) : ''}${x.certAt ? ' · 📜 certificate added' : ''}`, x.canCertify ? `<button class="btn sm ghost" data-cert="${esc(x.id)}">📜 Add certificate</button>` : '')).join(''), 'var(--ok)')}
+    ${needCert.length ? `<div class="card"><b>📜 Certificate of Completion</b><p class="muted" style="margin:6px 0 10px">${needCert.length} fully executed agreement${needCert.length > 1 ? 's don\'t' : ' doesn\'t'} have a certificate yet (all dates, not only the last 30 days). Each gets a new copy with the certificate as its last page; the current copy moves to "Archived (replaced)". Nothing is emailed.</p><button class="btn sm" id="certAll">Add certificates to all ${needCert.length}</button> <span class="muted" id="certProg"></span></div>` : ''}
     <p class="muted">Closed requests are not counted as pending. Click a BP name to open their request.</p>`;
   openDrawer('BP Agreement report', 'As of ' + new Date().toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }), body);
   const text = msaReportText(r);
   $('#repCopy').onclick = () => navigator.clipboard.writeText(text).then(() => toast('Report copied. Paste it into an email or chat.'), () => prompt('Copy the report:', text));
   $('#repRefresh').onclick = openMsaReport;
   drawer.querySelectorAll('[data-open]').forEach(a => a.onclick = e => { e.preventDefault(); openReq(a.dataset.open); });
+  drawer.querySelectorAll('[data-cert]').forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Adding…';
+    try { await Cert.addTo(b.dataset.cert); b.textContent = '✓ Certificate added'; } catch(e){ toast(e.message, true); b.disabled = false; b.textContent = '📜 Add certificate'; }
+  });
+  const ca = $('#certAll'); if (ca) ca.onclick = async () => {
+    if (!confirm(`Add a Certificate of Completion to ${needCert.length} fully executed agreement${needCert.length > 1 ? 's' : ''}? Keep this page open until it finishes.`)) return;
+    ca.disabled = true; let ok = 0; const fails = [];
+    for (const x of needCert) {
+      $('#certProg').textContent = `${ok + fails.length + 1} of ${needCert.length}: ${x.bp}…`;
+      try { await Cert.addTo(x.id); ok++; } catch(e){ fails.push(x.bp + ' (' + e.message + ')'); }
+    }
+    $('#certProg').textContent = `Done: ${ok} added${fails.length ? ', ' + fails.length + ' failed' : ''}.`;
+    if (fails.length) toast('Could not add: ' + fails.join('; '), true); else toast('Certificates added 📜');
+  };
   drawer.querySelectorAll('[data-remind]').forEach(b => b.onclick = async () => {
     if (!confirm(`Email ${b.dataset.email} a reminder to sign the Build Partner Agreement for ${b.dataset.bp}? Their link opens to just the agreement.`)) return;
     b.disabled = true;
@@ -1478,6 +1583,7 @@ function msaRow(d){
     : m.status === 'Signed by BP' ? (d.items.find(i => i.key === 'msa').status === 'Approved' ? '✍️ Signed by BP · ready for GoodPWR to countersign' : '✍️ Signed by BP online · approve it, then countersign') : 'Not signed online yet';
   return `<div class="kv" style="margin-top:6px;font-size:13px">💲 Option A <b>${esc(Agr.money(m.optionA))}</b> · Option B <b>${esc(Agr.money(m.optionB))}</b>${m.canEditTerms ? ` · <a href="#" id="msaEdit">Edit pricing</a>` : ''}</div>
     <div class="kv" style="font-size:13px">${st}</div>
+    ${m.certAt ? `<div class="kv" style="font-size:13px">📜 Certificate of Completion added ${fmtDate(m.certAt)}</div>` : m.canCertify ? `<div style="margin-top:6px"><button class="btn sm ghost" id="msaCert">📜 Add Certificate of Completion</button></div>` : ''}
     ${m.followUps ? `<div class="kv" style="font-size:13px">✉️ ${m.followUps} agreement-only reminder${m.followUps > 1 ? 's' : ''} · last ${fmtDate(m.lastEmailed)}</div>` : ''}
     ${m.canCountersign ? `<div style="margin-top:8px"><button class="btn sm" id="msaSign">✍️ Countersign for GoodPWR</button></div>`
       : m.status === 'Signed by BP' && d.items.find(i => i.key === 'msa').status === 'Approved' ? `<div class="muted" style="font-size:12px;margin-top:4px">Countersigned by ${esc((m.signers || []).join(', '))}.</div>` : ''}
@@ -1543,6 +1649,7 @@ function drawReq(d){
     box.innerHTML = msaTermsHtml(d.msa.optionA, d.msa.optionB, 'emsa').replace('margin:4px 0 10px 30px', 'margin:8px 0 0') + `<div class="footer-acts" style="margin-top:6px"><button class="btn sm" id="emsaGo">Save pricing</button></div>`;
     $('#emsaGo').onclick = () => act($('#emsaGo'), () => sapi('msaTerms', { id:d.id, optionA:$('#emsaA').value, optionB:$('#emsaB').value }), 'Pricing saved. The BP sees it on their link.');
   };
+  const mc = $('#msaCert'); if (mc) mc.onclick = () => confirm(`Add a Certificate of Completion to ${d.bpName}'s fully executed agreement?\n\nA new copy with the certificate is saved to their folder. The current copy moves to "Archived (replaced)". Nothing is emailed.`) && act(mc, () => Cert.addTo(d.id), 'Certificate added 📜');
   const ms = $('#msaSign'); if (ms) ms.onclick = () => {
     const box = $('#msaBox');
     box.innerHTML = `<div style="margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px">
@@ -1552,13 +1659,16 @@ function drawReq(d){
       const name = $('#gpName').value.trim(); if (!name) throw new Error('Type your full name to sign.');
       const f = await sapi('msaFile', { id:d.id });
       const bin = atob(f.data), u8 = new Uint8Array(bin.length); for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
-      return { name, bytes: await Agr.make(u8, { gpName: name, gpDate: todayStr() }, true) };
+      const signed = await Agr.make(u8, { gpName: name, gpDate: todayStr() }, true);
+      let cd = null; try { cd = await sapi('msaCertData', { id:d.id }); } catch (e) {}
+      if (!cd) return { name, bytes: signed, cert: false };
+      return { name, cert: true, bytes: await Cert.append(signed, Object.assign(cd, { gpName: name, gpEmail: S.email || '', gpSignedAt: new Date().toISOString() })) };
     };
     $('#gpPrev').onclick = () => Agr.open(stamp().then(x => x.bytes));
     $('#gpGo').onclick = () => {
       if (!$('#gpName').value.trim()) return toast('Type your full name to sign.', true);
       if (!confirm('Countersign the Build Partner Agreement for ' + d.bpName + ' and email them the fully signed copy?')) return;
-      act($('#gpGo'), async () => { const x = await stamp(); return sapi('msaCountersign', { id:d.id, name:x.name, data:u8ToB64(x.bytes) }); }, 'Agreement fully executed ✓ Copy emailed to the BP.');
+      act($('#gpGo'), async () => { const x = await stamp(); return sapi('msaCountersign', { id:d.id, name:x.name, data:u8ToB64(x.bytes), withCert: x.cert }); }, 'Agreement fully executed ✓ Copy emailed to the BP.');
     };
   };
   const ad = $('#adBtn'); if (ad) ad.onclick = () => {
